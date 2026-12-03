@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -2087,8 +2087,19 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 }
 
 /// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `DARNER_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
+/// their block, where the host allows it. `DARNER_POOL_SMALL=auto` (the
+/// default): with a discrete NVIDIA card; other cards keep 64 KiB multiples
+/// until tested. `1`: on any card; `0`: at multiples of 64 KiB, as every other texture.
+///
+/// The host's adapter is noted before the first texture is placed.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
+/// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
+/// their block, where the host allows it.
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
@@ -2118,7 +2129,23 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("DARNER_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = match set {
+            "0" => false,
+            "auto" => NVIDIA_CARD.load(Ordering::Relaxed),
+            _ => true,
+        };
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (DARNER_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
