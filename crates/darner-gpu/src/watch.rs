@@ -1190,11 +1190,17 @@ struct ResSpan {
     end: usize,
     watchable: bool,
     res_id: usize,
+    /// Generation when this span was probed. Replacing the mapping invalidates the cached span.
+    generation: u64,
 }
 
 /// Bumped whenever title memory changes hands: a probe that was in flight
 /// must not cache what it found of the old memory.
 static RES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn reservation_generation() -> u64 {
+    RES_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
 /// `RES_CACHE.len()`, so an invalidation with nothing cached takes no lock.
 static RES_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Page -> the span of its reservation, when that span is known.
@@ -1233,7 +1239,7 @@ fn res_invalidate(at: usize, len: usize) {
 
 /// What `VirtualQuery` and a non-destructive `GetWriteWatch(0, ...)` say of
 /// `page`: the span, and whether it may be cached.
-fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
+fn res_probe_page(page: usize, want: usize, generation: u64) -> (usize, ResSpan, bool) {
     use crate::memcalls::sys::{
         GetWriteWatch, MEMORY_BASIC_INFORMATION, MEM_FREE, MEM_PRIVATE, VirtualQuery,
     };
@@ -1242,16 +1248,16 @@ fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((page * PAGE) as *const _, &mut info, size_of_val(&info)) };
     if n == 0 || info.State == MEM_FREE || info.RegionSize == 0 {
-        return (page, ResSpan { end: page + 1, watchable: false, res_id: 0 }, false);
+        return (page, ResSpan { end: page + 1, watchable: false, res_id: 0, generation }, false);
     }
     let reg_base = info.BaseAddress as usize;
     let reg_end = reg_base.saturating_add(info.RegionSize);
-    let fallback = (page, ResSpan { end: page + 1, watchable: false, res_id: 0 }, false);
+    let fallback = (page, ResSpan { end: page + 1, watchable: false, res_id: 0, generation }, false);
     if info.Type != MEM_PRIVATE {
         if reg_base.is_multiple_of(PAGE) && reg_end.is_multiple_of(PAGE) && reg_end > reg_base {
             return (
                 reg_base / PAGE,
-                ResSpan { end: reg_end / PAGE, watchable: false, res_id: reg_base / PAGE },
+                ResSpan { end: reg_end / PAGE, watchable: false, res_id: reg_base / PAGE, generation },
                 true,
             );
         }
@@ -1279,11 +1285,11 @@ fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
             // reservation of gigabytes are many where blocks are guarded.
             let end = allocation_end_upto(alloc_base, page * PAGE, want.saturating_mul(PAGE)) / PAGE;
             if alloc_base.is_multiple_of(PAGE) && page < end {
-                return (page, ResSpan { end, watchable: true, res_id: alloc_base / PAGE }, true);
+                return (page, ResSpan { end, watchable: true, res_id: alloc_base / PAGE, generation }, true);
             }
             return (
                 reg_base / PAGE,
-                ResSpan { end: (reg_end / PAGE).max(page + 1), watchable: true, res_id: alloc_base / PAGE },
+                ResSpan { end: (reg_end / PAGE).max(page + 1), watchable: true, res_id: alloc_base / PAGE, generation },
                 false,
             );
         }
@@ -1292,19 +1298,19 @@ fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
             let start = alloc_base / PAGE;
             let end = alloc_end / PAGE;
             if start <= page && page < end {
-                return (start, ResSpan { end, watchable: true, res_id: start }, true);
+                return (start, ResSpan { end, watchable: true, res_id: start, generation }, true);
             }
         }
         return (
             reg_base / PAGE,
-            ResSpan { end: (reg_end / PAGE).max(page + 1), watchable: true, res_id: alloc_base / PAGE },
+            ResSpan { end: (reg_end / PAGE).max(page + 1), watchable: true, res_id: alloc_base / PAGE, generation },
             false,
         );
     }
     if reg_base.is_multiple_of(PAGE) && reg_end.is_multiple_of(PAGE) && reg_end > reg_base {
         return (
             reg_base / PAGE,
-            ResSpan { end: reg_end / PAGE, watchable: false, res_id: reg_base / PAGE },
+            ResSpan { end: reg_end / PAGE, watchable: false, res_id: reg_base / PAGE, generation },
             true,
         );
     }
@@ -1328,7 +1334,7 @@ fn res_clip_pieces(pieces: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
                     let res_gen = RES_GEN.load(std::sync::atomic::Ordering::Acquire);
                     let probing = std::time::Instant::now();
                     PROBE_QUERIES.with(|q| q.set(0));
-                    let probed = res_probe_page(cur, last);
+                    let probed = res_probe_page(cur, last, res_gen);
                     crate::askline::probe(
                         2 + PROBE_QUERIES.with(std::cell::Cell::get),
                         probing.elapsed().as_nanos() as u64,
@@ -1393,6 +1399,21 @@ fn res_runs(pieces: &[(usize, usize, usize)], gap: usize) -> Vec<(usize, usize, 
         i = k;
     }
     runs
+}
+
+/// Identifies one proven Windows write-watch span covering the entire range.
+/// A remap or free removes the span. A later allocation at the same address gets a new generation.
+pub(crate) fn watched_reservation(start: usize, end: usize) -> Option<u64> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let covering = || {
+        let cache = RES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.range(..=first).next_back().map(|(_, &span)| span).filter(|s| s.end >= last)
+    };
+    let span = covering().or_else(|| {
+        res_clip_pieces(&[(first, last)]);
+        covering()
+    })?;
+    span.watchable.then_some(span.generation)
 }
 
 /// The pages of one reservation's run; a refused asking is cached and split

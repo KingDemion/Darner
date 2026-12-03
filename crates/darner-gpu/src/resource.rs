@@ -2005,6 +2005,8 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// Two live staging buffers have named this copy. Either can still be submitted.
+    pub(crate) overlapping_staging: std::sync::atomic::AtomicBool,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -6883,6 +6885,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            overlapping_staging: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
@@ -6921,6 +6924,7 @@ impl HostTexture {
             serial,
             grown: Default::default(),
             holds: Default::default(),
+            overlapping_staging: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
@@ -6949,6 +6953,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            overlapping_staging: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
