@@ -258,7 +258,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploads.uploaded() && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
@@ -521,8 +521,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
             // staging buffer. It sets once=false before refreshing under this
             // lock. Only the original one-shot upload can still be marked clean.
             if staging.once.load(Relaxed) {
-                staging.uploaded.store(true, Relaxed);
-                staging.dirty.store(false, Relaxed);
+                staging.uploads.copied();
                 *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
                     last.hash.map(|hash| (staging.first, hash));
             }
