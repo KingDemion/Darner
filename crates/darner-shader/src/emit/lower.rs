@@ -8145,6 +8145,11 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A table entry, declared a constant buffer or not: read only where
+        // the host's word says one is there ([`Lower::constant_slot_guard`]).
+        let only_constants = self.constant_slot_guard(src)?;
+        let at = self.begin_guarded(only_constants);
+        let c = self.cur;
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
@@ -8155,8 +8160,13 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut read = Vec::with_capacity(count as usize);
         for k in 0..count {
             let x = match constant {
+                Some(base) if super::shader::cb_rows_bounded() && base.saturating_add(4 * k) >> 4 > 4095 => {
+                    // Past the 64 KB a constant buffer can have: 0, as `cbuffer_dword` gives.
+                    self.s.m.i32(0)
+                }
                 Some(base) => {
                     let byte = base + 4 * k;
                     let row = match rows.get(&(byte >> 4)) {
@@ -8183,6 +8193,11 @@ impl<'a> Lower<'a> {
                     self.cbuffer_dword(h, a)
                 }
             };
+            read.push(x);
+        }
+        let zero = self.s.m.i32(0);
+        let read: Vec<(V, V)> = read.into_iter().map(|x| (x, zero)).collect();
+        for (k, x) in self.end_guarded(at, &read).into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -8303,10 +8318,30 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword at a computed byte address of a constant buffer.
+    ///
+    /// Past the 4,096 rows (64 KB) a constant buffer can have, the row read
+    /// is row 0 and the dword 0 ([`super::shader::cb_rows_bounded`]): the
+    /// console gives 0 for a scalar buffer load out of its view (here only
+    /// past 64 KB, not past the view's own size). Row 0, not the last row:
+    /// NVIDIA's constant loads carry the view's size and stop the card
+    /// ("Invalid Constant Address LDC") on a row past it, and row 4095 is
+    /// past every view under 64 KB (RTX 4090, 2026-12-04, compute
+    /// be6ce5d849d51127 reading a 768-byte view at row 4095). Rows past a
+    /// view's real size below 64 KB stay unchecked (root views, and table
+    /// views read at a uniform address or without a start bias).
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let (ri, inside) = if super::shader::cb_rows_bounded() {
+            let last = self.s.m.i32(4095);
+            let inside = self.s.m.cmp(c, pred::IULE, ri, last);
+            let zero = self.s.m.i32(0);
+            let ri = self.s.m.select(c, inside, ri, zero);
+            (ri, Some(inside))
+        } else {
+            (ri, None)
+        };
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -8325,6 +8360,10 @@ impl<'a> Lower<'a> {
             let jc = self.s.m.i32(j);
             let is = self.s.m.cmp(c, pred::EQ, comp, jc);
             x = self.s.m.select(c, is, e, x);
+        }
+        if let Some(inside) = inside {
+            let zero = self.s.m.i32(0);
+            x = self.s.m.select(c, inside, x, zero);
         }
         x
     }
@@ -8734,6 +8773,71 @@ impl<'a> Lower<'a> {
             .find(|u| u.user_data == rp.user_data)
             .map(|u| u.kind);
         (kind == Some(ResourceType::Uav)).then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
+    }
+
+    /// For a constant read through the descriptor `src` loaded from a table
+    /// entry, declared a constant buffer or not: whether the host's word
+    /// for the slot says a constant buffer view is there
+    /// ([`super::shader::VIEW_CONSTANT`]), the condition to read under. The
+    /// title may leave such an entry empty or put a buffer view there, and a
+    /// constant read through either stops NVIDIA cards; the console reads
+    /// any buffer descriptor. `None`: read as before (not a table entry, or
+    /// `DARNER_CBV_SLOT_GUARD=0`,
+    /// [`super::shader::cbv_slot_guard`]).
+    fn constant_slot_guard(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::cbv_slot_guard() {
+            return Ok(None);
+        }
+        // Every place it may be loaded from a table entry (a descriptor
+        // chosen by control flow or SCC among such too), at an entry the
+        // program computes too: the slot below is the one `handle` reads,
+        // `heap_index` taking the load's own registers.
+        // (Declared constant buffers too: the shader of the indirect mesh
+        // draws of 2026-12-03, translated with only undeclared entries
+        // guarded, came out the same.)
+        let leaves = src.leaves();
+        let tabled = |leaf: &&Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return false;
+            };
+            self.scalar
+                .get(load)
+                .is_some_and(|a| self.x.native.layout.get(a.param).is_some_and(|rp| rp.root == RootType::Table))
+        };
+        if leaves.is_empty() || !leaves.iter().all(tabled) {
+            return Ok(None);
+        }
+        let word = match src {
+            Source::Loaded { .. } => match self.slot_word(src, true)? {
+                Some(word) => word,
+                None => return Ok(None),
+            },
+            _ => {
+                // The heap index the read takes (as `handle` finds it), its
+                // word in the table.
+                let slot = match src {
+                    Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8),
+                    _ => self.lane_heap_index(src, false),
+                };
+                let Ok(slot) = slot else {
+                    return Ok(None);
+                };
+                let slot = if super::shader::view_start_remainder() {
+                    self.clamp_view_slot(slot)
+                } else {
+                    let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+                    let v = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[slot, last]);
+                    self.s.m.tag(v, Tag::Clamp);
+                    v
+                };
+                self.load_slot_word(super::shader::SLOT_TABLE_STRIDES, slot)
+            }
+        };
+        let c = self.cur;
+        let bits = self.s.m.i32(super::shader::VIEW_INTEGER | super::shader::VIEW_SIGNED);
+        let kind = self.s.m.bin(c, Bin::And, word, bits);
+        let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+        Ok(Some(self.s.m.cmp(c, pred::EQ, kind, constant)))
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -13837,10 +13941,6 @@ impl<'a> Lower<'a> {
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
             let raw = self.constants_raw(site, src)?;
-            let h = match raw {
-                Some(h) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
-            };
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -13849,21 +13949,47 @@ impl<'a> Lower<'a> {
                 }
                 None => off,
             };
+            // Lanes the instruction does not run for read row 0: their
+            // address register holds unrelated values, and the load runs
+            // for every lane here (only the write is guarded). A row past
+            // the view stops an NVIDIA card ([`Lower::cbuffer_dword`]).
+            let byte = match guard {
+                Some(g) if super::shader::cb_rows_bounded() => {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(c, g, byte, zero)
+                }
+                _ => byte,
+            };
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            // (A table entry: read only where the host's word says a constant
+            // buffer view is there, [`Lower::constant_slot_guard`].)
+            let only_constants = match raw {
+                Some(_) => None,
+                None => self.constant_slot_guard(src)?,
+            };
+            let at = self.begin_guarded(only_constants);
+            let h = match raw {
+                Some(h) => h,
+                None => self.handle(site, src, false, (13, 0x1_0000))?,
+            };
+            let mut read = Vec::new();
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
-                self.write(inst, Reg::V(reg), x, guard);
-                return Ok(());
+                read.push(self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at)));
+            } else {
+                let bounds = self.view_bounds(h, src);
+                for k in 0..count {
+                    let a = self.view_byte(bounds, byte, 4 * k, 4);
+                    read.push(match raw {
+                        Some(_) => self.raw_dwords(h, a, 1)[0],
+                        None => self.cbuffer_dword(h, a),
+                    });
+                }
             }
-            let bounds = self.view_bounds(h, src);
-            for k in 0..count {
-                let a = self.view_byte(bounds, byte, 4 * k, 4);
-                let x = match raw {
-                    Some(_) => self.raw_dwords(h, a, 1)[0],
-                    None => self.cbuffer_dword(h, a),
-                };
+            let zero = self.s.m.i32(0);
+            let read: Vec<(V, V)> = read.into_iter().map(|x| (x, zero)).collect();
+            for (k, x) in self.end_guarded(at, &read).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
