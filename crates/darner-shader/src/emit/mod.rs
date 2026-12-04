@@ -113,6 +113,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
+pub mod glass_dither;
+pub mod glass_dirt;
 #[cfg(all(test, windows))]
 mod sample_offsets_tests;
 mod sampler;
@@ -155,6 +157,25 @@ pub use shader::{
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+
+/// Whether a pixel lane the console kills keeps running (`DARNER_KILL_CONTINUE=1`; off unless
+/// set). A lane branch whose one side ends the program with no export becomes a discard of the
+/// lanes that take it and a branch of every lane to the other side, keeping killed lanes alive
+/// as helpers for subsequent quad reads (fixes frosted glass stipple when RT is off).
+pub fn kill_continue() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KILL_CONTINUE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_KILL_CONTINUE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test choice for [`kill_continue`], for its thread only.
+    pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
