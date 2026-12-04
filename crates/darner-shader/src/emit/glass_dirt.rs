@@ -1,7 +1,7 @@
-﻿//! \`DARNER_GLASS_DIRT_OPACITY=<float>\`: the house window glass program
+﻿//! `DARNER_GLASS_DIRT_OPACITY=<float>`: the house window glass program
 //! (container hash b37565055f2f7d3b) reads its dirt texture at 0x5b0, and
-//! that texture's fourth channel, clamped at 0x9b8 (\`v_max_f32 v41, v46, v46
-//! clamp\`), sets how much dirt covers each pixel. Here that channel draws grey
+//! that texture's fourth channel, clamped at 0x9b8 (`v_max_f32 v41, v46, v46
+//! clamp`), sets how much dirt covers each pixel. Here that channel draws grey
 //! vertical drips that console footage of the same windows does not show
 //! (even milky haze with specks). With the switch the clamped value is that
 //! constant everywhere: the haze stays, the drips go; the texture's color
