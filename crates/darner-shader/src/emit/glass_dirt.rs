@@ -7,7 +7,7 @@
 //! constant everywhere: the haze stays, the drips go; the texture's color
 //! channels, and with them the specks, are left as they are. 0.4 keeps the
 //! panes' average brightness (desk window, 2026-12-02). Found by pinning the
-//! value in a running game. Off unless set.
+//! value in a running game. Defaults to 0.4; override with DARNER_GLASS_DIRT_OPACITY.
 
 use std::cell::Cell;
 
@@ -19,12 +19,15 @@ thread_local! {
     static CURRENT: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
-/// The opacity's bits, if the switch is set.
+/// The opacity's bits (0.4 by default; set DARNER_GLASS_DIRT_OPACITY to override).
 fn value() -> Option<u32> {
-    std::env::var("DARNER_GLASS_DIRT_OPACITY")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .map(f32::to_bits)
+    Some(
+        std::env::var("DARNER_GLASS_DIRT_OPACITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.4)
+            .to_bits(),
+    )
 }
 
 /// The opacity's bits, if the switch applies to this program.
