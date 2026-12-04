@@ -54,6 +54,15 @@ pub fn view_start_remainder() -> bool {
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// A [`SLOT_STRIDES`] dword of exactly this (its stride 0, [`VIEW_SIGNED`]
+/// alone, which no buffer view has): the slot holds a constant buffer view
+/// with bytes behind it. A shader reads a table entry as a constant buffer,
+/// declared one or not, only then (zeros otherwise, [`cbv_slot_guard`]): a
+/// constant read through another kind of view, or a null one, stops NVIDIA
+/// cards ("Invalid Constant Address LDC", 2026-12-03, indirect mesh draws
+/// whose tables the host never sees: the title's slots held a null or a
+/// buffer view there).
+pub const VIEW_CONSTANT: u32 = VIEW_SIGNED;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
@@ -310,6 +319,27 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Table entries read as constant buffers only where the host's word for the slot says a
+/// constant buffer view with bytes is there ([`VIEW_CONSTANT`]), zeros otherwise
+/// (`DARNER_CBV_SLOT_GUARD=0`: read whatever the slot holds, as before). On NVIDIA cards a
+/// constant read through a null or a buffer view stops the card ("Invalid Constant Address
+/// LDC"); the console reads zeros through an empty entry. Part of the translation: the shader cache keys on the switch.
+pub fn cbv_slot_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_CBV_SLOT_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// Constant buffer rows read by a computed index held to the 4,096 a constant buffer has: past
+/// them row 0 is read and the dword is 0, and per-lane reads load row 0 for lanes the
+/// instruction does not run for (`DARNER_CB_ROWS=0`: as before, unbounded and every lane at its
+/// own row). NVIDIA cards stop on a constant load past the view's size ("Invalid Constant
+/// Address LDC"; 2026-12-04, inactive lanes of the tiled shadow cascades read row 4095 of a
+/// 768-byte view). Part of the translation: the shader cache keys on the switch.
+pub fn cb_rows_bounded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_CB_ROWS").is_none_or(|v| v != "0"))
 }
 
 /// Renderer port 5 (`DARNER_PORT_CBV=1`; off by default): constant buffers are read as raw
