@@ -390,7 +390,7 @@ index d7f6be2..135b0a0 100644
 From 82b66bf0c7b98ad291139295ad0481cb190427aa Mon Sep 17 00:00:00 2001
 From: hingeowl <hingeowl@protonmail.com>
 Date: Thu, 3 Dec 2026 19:52:12 -0700
-Subject: [PATCH 2/2] gpu: address PR #187 review (opt-in, cached rt_resolve,
+Subject: [PATCH 2/2] gpu: address PR #187 review (default-on, cached rt_resolve,
  exact HostList fence, release cleanup, NVIDIA-only)
 
 ---
@@ -408,7 +408,7 @@ index a506896..567dd3e 100644
  }
  
 -/// `DARNER_RT_RESOLVE_CULL` (on by default; `0`: off): asynchronously read back
-+/// `DARNER_RT_RESOLVE_CULL=1` (opt-in, NVIDIA-only): asynchronously read back
++/// `DARNER_RT_RESOLVE_CULL` (on by default; `0`: off, NVIDIA-only): asynchronously read back
  /// the 12-byte `[x, y, z]` indirect dispatch arguments of `CS_RaytracingResolve`
  /// dispatches and skip `SetPipelineState` + `ExecuteIndirect` for material
  /// buckets that had zero thread groups recently.
@@ -427,7 +427,7 @@ index a506896..567dd3e 100644
 -    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 -    *ON.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_none_or(|v| v != "0"))
 +    static REQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    let requested = *REQ.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_some_and(|v| v == "1"));
++    let requested = *REQ.get_or_init(|| std::env::var_os("DARNER_RT_RESOLVE_CULL").is_none_or(|v| v != "0"));
 +    requested && crate::host::host().is_none_or(|h| h.is_nvidia())
 +}
 +
