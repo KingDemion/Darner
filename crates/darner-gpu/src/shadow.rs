@@ -1137,6 +1137,23 @@ pub(crate) fn copy_line(budget: u64) -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Changes whenever a card-backed shadow is added to CARDED.
+static CARDED_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// A start-sorted snapshot and the maximum end at each prefix. Weak references
+/// keep this index from extending shadow lifetimes.
+struct CardedRangeIndex {
+    generation: u64,
+    ranges: Vec<(usize, usize, usize, std::sync::Weak<Shadow>)>,
+    prefix_max_end: Vec<usize>,
+}
+
+static CARDED_RANGE_INDEX: Mutex<CardedRangeIndex> = Mutex::new(CardedRangeIndex {
+    generation: u64::MAX,
+    ranges: Vec::new(),
+    prefix_max_end: Vec::new(),
+});
+
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
 /// submission looked at every copy (some 3,900 in the first gameplay area,
@@ -1168,6 +1185,7 @@ fn carded(shadow: &Arc<Shadow>) {
         carded.retain(|weak| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
+    CARDED_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -2203,12 +2221,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
-        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
-            continue;
-        }
+    let end = dst + len;
+    for shadow in carded_overlapping(dst, end) {
+        let (start, stop) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+        let (from, to) = (dst.max(start), end.min(stop));
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
@@ -2521,6 +2537,83 @@ pub(crate) fn idle_cpu_mirrors(idle_ms: u64, idle_frames: u64, out: &mut Vec<(us
 
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+/// Return matching indices in reverse start order. prefix_max_end[i] is the
+/// greatest end among ranges[..=i].
+fn overlap_indices(ranges: &[(usize, usize)], prefix_max_end: &[usize], from: usize, to: usize) -> Vec<usize> {
+    let upper = ranges.partition_point(|range| range.0 < to);
+    let mut hits = Vec::new();
+    let mut i = upper;
+    while i > 0 {
+        i -= 1;
+        if prefix_max_end[i] <= from {
+            break;
+        }
+        if ranges[i].1 > from {
+            hits.push(i);
+        }
+    }
+    hits
+}
+
+/// The card-backed copies whose title-memory spans overlap [from, to).
+///
+/// The index is rebuilt only when a copy is added, not for each submission.
+/// Sorting by start bounds the search at to; prefix maximum ends let it stop
+/// once no earlier interval can reach from. Overlapping and nested spans are
+/// handled without assuming title buffers are disjoint.
+fn carded_overlapping(from: usize, to: usize) -> Vec<Arc<Shadow>> {
+    if from >= to {
+        return Vec::new();
+    }
+
+    let generation = CARDED_GENERATION.load(Ordering::Acquire);
+    let mut index = CARDED_RANGE_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if index.generation != generation {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranges: Vec<_> = carded
+            .iter()
+            .enumerate()
+            .filter_map(|(order, weak)| {
+                let shadow = weak.upgrade()?;
+                let start = shadow.start as usize;
+                let end = (shadow.start + shadow.len) as usize;
+                Some((start, end, order, Arc::downgrade(&shadow)))
+            })
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.0);
+        let mut maximum = 0usize;
+        let prefix_max_end = ranges
+            .iter()
+            .map(|range| {
+                maximum = maximum.max(range.1);
+                maximum
+            })
+            .collect();
+        index.ranges = ranges;
+        index.prefix_max_end = prefix_max_end;
+        index.generation = generation;
+    }
+
+    let upper = index.ranges.partition_point(|range| range.0 < to);
+    let mut hits = Vec::new();
+    let mut i = upper;
+    while i > 0 {
+        i -= 1;
+        if index.prefix_max_end[i] <= from {
+            break;
+        }
+        let (start, end, order, weak) = &index.ranges[i];
+        if *start < to && *end > from
+            && let Some(shadow) = weak.upgrade()
+        {
+            hits.push((*order, shadow));
+        }
+    }
+    // Preserve CARDED's original insertion order for overlapping copies.
+    hits.sort_unstable_by_key(|hit| hit.0);
+    hits.into_iter().map(|(_, shadow)| shadow).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -15188,5 +15281,20 @@ mod hot_window_tests {
         assert_eq!(top.iter().map(|r| r.1).collect::<Vec<_>>(), vec![0x4000, 0x2000]);
         let (_, one) = hot_table(&rows, 1);
         assert_eq!(one.len(), 1);
+    }
+}
+
+
+#[cfg(test)]
+mod carded_range_tests {
+    use super::overlap_indices;
+
+    #[test]
+    fn finds_overlapping_and_nested_spans() {
+        let ranges = [(0, 130), (110, 120), (130, 140), (150, 160)];
+        let prefix_max_end = [130, 130, 140, 160];
+        assert_eq!(overlap_indices(&ranges, &prefix_max_end, 90, 95), [0]);
+        assert_eq!(overlap_indices(&ranges, &prefix_max_end, 115, 135), [2, 1, 0]);
+        assert!(overlap_indices(&ranges, &prefix_max_end, 140, 150).is_empty());
     }
 }
