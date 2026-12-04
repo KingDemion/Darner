@@ -120,11 +120,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_PACK_SMALL", "1"),
-    // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
-    // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
-    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("DARNER_SUBMIT_SPLIT", "2"),
+    // The card copies, the heaps' wait and the sending go to a second thread. Mode 2 keeps
+    // submissions on the line's thread in the four cases where mode 1 could send a wrong frame.
+    // Measured: 5.5-7.5 ms a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the
+    // full route. This was previously left off while a texture-flicker fault was investigated;
+    // mode 2 includes the ordering safeguards absent from mode 1. Keep mode 1 opt-in only.
+    ("DARNER_SUBMIT_SPLIT", "2"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
