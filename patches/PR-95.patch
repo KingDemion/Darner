@@ -2,10 +2,10 @@ PR #95:
 From c3d1a3c8314c758bc50f37b31e53cbf8e609ebcc Mon Sep 17 00:00:00 2001
 From: hingeowl <hingeowl@protonmail.com>
 Date: Thu, 3 Dec 2026 01:46:42 -0700
-Subject: [PATCH] loader: add opt-in RAGE 9 LOD, cull, shadow, volumetric, and
+Subject: [PATCH] loader: enable RAGE 9 LOD, cull, shadow, volumetric, and
  foliage distance switches
 
-Ported from VIctory-xmem df5e8089 + 95966c7d (all off by default, env vars renamed to DARNER_*).
+Ported from VIctory-xmem df5e8089 + 95966c7d (enabled by default with a conservative performance preset; env vars renamed to DARNER_*).
 
 Upstream-Repository: https://github.com/lobomfz/VIctory-xmem
 Upstream-Commit: df5e80893ba2a13e410659cc0a077cebed3ae7c5
@@ -25,7 +25,7 @@ index 64b1704..5e2b019 100644
              }
          }
      }
-+    // Opt-in RAGE 9 LOD, culling, shadow, volumetric, and foliage distance switches
++    // Default-on RAGE 9 LOD, culling, shadow, volumetric, and foliage distance optimizations
 +    // (`DARNER_LOD_SCALE`, `DARNER_SMALL_CULL`, `DARNER_VEHICLE_LOD_BIAS`, etc.; enabled by default (set a variable to 0/off to retain the title default where supported)).
 +    #[cfg(windows)]
 +    if execute {
