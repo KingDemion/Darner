@@ -4549,6 +4549,9 @@ impl State {
         if crate::resource::tex_residency_two() && sync.is_none() {
             let wanted = crate::resource::tex_residency_urgent(host.id());
             if !wanted.is_empty() {
+                // The urgent set can contain at most one entry per requested slot.
+                // Reserve once rather than growing and rehashing while draining a large due queue.
+                urgent.reserve(wanted.len());
                 let wanted_set: std::collections::HashSet<u32> = wanted.iter().copied().collect();
                 let (mut first, mut first_known) = (Vec::new(), Vec::new());
                 let (mut rest, mut rest_known) = (Vec::with_capacity(due.len()), Vec::with_capacity(due.len()));
