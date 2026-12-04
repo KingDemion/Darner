@@ -1144,7 +1144,7 @@ static CARDED_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// keep this index from extending shadow lifetimes.
 struct CardedRangeIndex {
     generation: u64,
-    ranges: Vec<(usize, usize, std::sync::Weak<Shadow>)>,
+    ranges: Vec<(usize, usize, usize, std::sync::Weak<Shadow>)>,
     prefix_max_end: Vec<usize>,
 }
 
@@ -2574,11 +2574,12 @@ fn carded_overlapping(from: usize, to: usize) -> Vec<Arc<Shadow>> {
         let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
         let mut ranges: Vec<_> = carded
             .iter()
-            .filter_map(|weak| {
+            .enumerate()
+            .filter_map(|(order, weak)| {
                 let shadow = weak.upgrade()?;
                 let start = shadow.start as usize;
                 let end = (shadow.start + shadow.len) as usize;
-                Some((start, end, Arc::downgrade(&shadow)))
+                Some((start, end, order, Arc::downgrade(&shadow)))
             })
             .collect();
         ranges.sort_unstable_by_key(|range| range.0);
@@ -2595,11 +2596,24 @@ fn carded_overlapping(from: usize, to: usize) -> Vec<Arc<Shadow>> {
         index.generation = generation;
     }
 
-    let spans: Vec<_> = index.ranges.iter().map(|range| (range.0, range.1)).collect();
-    overlap_indices(&spans, &index.prefix_max_end, from, to)
-        .into_iter()
-        .filter_map(|i| index.ranges[i].2.upgrade())
-        .collect()
+    let upper = index.ranges.partition_point(|range| range.0 < to);
+    let mut hits = Vec::new();
+    let mut i = upper;
+    while i > 0 {
+        i -= 1;
+        if index.prefix_max_end[i] <= from {
+            break;
+        }
+        let (start, end, order, weak) = &index.ranges[i];
+        if *start < to && *end > from
+            && let Some(shadow) = weak.upgrade()
+        {
+            hits.push((*order, shadow));
+        }
+    }
+    // Preserve CARDED's original insertion order for overlapping copies.
+    hits.sort_unstable_by_key(|hit| hit.0);
+    hits.into_iter().map(|(_, shadow)| shadow).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
