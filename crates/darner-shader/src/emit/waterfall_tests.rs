@@ -102,7 +102,7 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
     run_with_strides(shader, views, &[]).into_iter().map(|(label, mut words)| (label, words.remove(0))).collect()
 }
 
-fn run_with_strides(
+pub(super) fn run_with_strides(
     shader: &HostShader, views: &[View], strides: &[u32],
 ) -> Vec<(&'static str, Vec<Vec<u32>>)> {
     let samplers = [D3D12_SAMPLER_DESC {
