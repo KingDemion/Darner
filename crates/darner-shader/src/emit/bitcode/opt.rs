@@ -45,6 +45,8 @@
 
 use std::collections::HashMap;
 
+mod guarded_facts;
+
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -2738,7 +2740,15 @@ impl Module {
     /// select(g, _, old)` chains—including across narrowed nested guards
     /// `and(g, inner)`—so `simplify` cancels paired bitcasts and `DEAD` drops
     /// intermediate guarded selects.
+    ///
+    /// `DARNER_GUARD_FACTS` (on by default, `=0` off) runs the monotone form instead
+    /// (`opt/guarded_facts.rs`): this one's demand loses what a value's uses know
+    /// when the work list reaches a select as a false arm before it reaches it
+    /// unguarded (about 11k instructions of IrradianceCache_Shade folded).
     fn simplify_guarded_uses(&mut self) -> bool {
+        if guarded_facts::on() {
+            return self.simplify_guarded_uses_facts();
+        }
         const MAX_CONJ: usize = 8;
 
         /// Small sorted, deduplicated set of `i1` `V::Inst` atoms known to be `true`.
@@ -8025,6 +8035,41 @@ mod tests {
             .collect();
         assert_eq!(selects.len(), 2, "nested selects should collapse via known And/Or");
         m.write();
+    }
+
+    /// `DARNER_GUARD_FACTS=1`: a select first reached as another select's false arm and then
+    /// read unguarded keeps its true arm's guard (the old demand joined the two to "nothing
+    /// known", so `inner` stayed); with the switch off the old result is kept.
+    fn guard_facts_case(on: bool) -> usize {
+        guarded_facts::TEST_ON.set(Some(on));
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (z, k1, k2, k3, k4, k5, k6, k7) =
+            (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4), m.i32(5), m.i32(6), m.i32(7));
+        let r0 = m.call(b, reads, vec![z, k1]);
+        let r1 = m.call(b, reads, vec![z, k2]);
+        let a = m.call(b, reads, vec![z, k3]);
+        let oa = m.call(b, reads, vec![z, k4]);
+        let old = m.call(b, reads, vec![z, k5]);
+        let y = m.call(b, reads, vec![z, k6]);
+        let g0 = m.cmp(b, pred::NE, r0, z);
+        let g1 = m.cmp(b, pred::NE, r1, z);
+        let inner = m.select(b, g0, a, oa);
+        let x = m.bin(b, Bin::Add, inner, k7);
+        let s0 = m.select(b, g0, x, old);
+        let s1 = m.select(b, g1, y, s0);
+        m.call(b, writes, vec![s0, z]);
+        m.call(b, writes, vec![s1, k1]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | REUSE | DEAD);
+        guarded_facts::TEST_ON.set(None);
+        m.write();
+        m.blocks[b].body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..))).count()
+    }
+
+    #[test]
+    fn guard_facts_keep_true_arm_guard_after_false_arm_use() {
+        assert_eq!(guard_facts_case(false), 3, "old demand: the inner select stays");
+        assert_eq!(guard_facts_case(true), 2, "monotone demand: the inner select goes");
     }
 
     #[test]

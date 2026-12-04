@@ -52,6 +52,40 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// How a [`Bool`] was first made from others by the mask code (`DARNER_MASK_RECIPES=1`):
+/// lowering may build it so, one i1 operation over its operands, where that takes fewer
+/// operations than one per decision node (a folded EXEC test, "low half OR high half", whose
+/// node order interleaves the two halves' compares). The same function either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recipe {
+    And(Bool, Bool),
+    Or(Bool, Bool),
+    Xor(Bool, Bool),
+    Not(Bool),
+    /// if first then second else third.
+    Ite(Bool, Bool, Bool),
+}
+
+impl Recipe {
+    pub fn operands(self) -> Vec<Bool> {
+        match self {
+            Recipe::And(a, b) | Recipe::Or(a, b) | Recipe::Xor(a, b) => vec![a, b],
+            Recipe::Not(a) => vec![a],
+            Recipe::Ite(f, g, h) => vec![f, g, h],
+        }
+    }
+}
+
+/// Whether [`Recipe`]s are kept and used: unless `DARNER_MASK_RECIPES=0` (on by default;
+/// part of the shader cache's key). Exact: a recipe is the same boolean function as the nodes.
+pub fn mask_recipes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_MASK_RECIPES").is_none_or(|v| v != "0"))
+}
+
+/// How deep [`Bools::given`] and lowering follow recipes before they take the nodes.
+pub const RECIPE_DEPTH: usize = 64;
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -64,6 +98,9 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// See [`Recipe`]; kept only when `record`.
+    recipes: Map<Bool, Recipe>,
+    record: bool,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -125,6 +162,8 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            recipes: Map::default(),
+            record: mask_recipes(),
         }
     }
 
@@ -249,21 +288,60 @@ impl Bools {
         }
     }
 
+    /// The recipe `b` was first made by, if kept.
+    pub fn recipe(&self, b: Bool) -> Option<Recipe> {
+        self.recipes.get(&b).copied()
+    }
+
+    /// The number of decision nodes of `b` and the variables it tests, sorted.
+    pub fn shape(&self, b: Bool) -> (usize, Vec<u32>) {
+        let mut seen: std::collections::HashSet<Bool, BuildHasherDefault<Fx>> = Default::default();
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            vars.push(v);
+            stack.extend([lo, hi]);
+        }
+        vars.sort_unstable();
+        vars.dedup();
+        (seen.len(), vars)
+    }
+
+    fn note(&mut self, r: Bool, recipe: Recipe) -> Bool {
+        if self.record && r.0 > 1 {
+            self.recipes.entry(r).or_insert(recipe);
+        }
+        r
+    }
+
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let r = self.ite(a, b, Bool::FALSE);
+        self.note(r, Recipe::And(a, b))
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let r = self.ite(a, Bool::TRUE, b);
+        self.note(r, Recipe::Or(a, b))
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let r = self.ite(a, Bool::FALSE, Bool::TRUE);
+        self.note(r, Recipe::Not(a))
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
-        let nb = self.not(b);
-        self.ite(a, nb, b)
+        let nb = self.ite(b, Bool::FALSE, Bool::TRUE);
+        let r = self.ite(a, nb, b);
+        self.note(r, Recipe::Xor(a, b))
+    }
+
+    /// [`Self::ite`] for the mask code: keeps the recipe.
+    fn select(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        let r = self.ite(f, g, h);
+        self.note(r, Recipe::Ite(f, g, h))
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -366,8 +444,8 @@ impl Bools {
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        let nb = self.ite(b, Bool::FALSE, Bool::TRUE);
+        self.ite(a, nb, Bool::FALSE) == Bool::FALSE
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -383,7 +461,7 @@ impl Bools {
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
         let r = if self.born[v as usize] >= from {
-            self.or(lo, hi)
+            self.ite(lo, Bool::TRUE, hi)
         } else {
             self.mk(v, lo, hi)
         };
@@ -410,10 +488,61 @@ impl Bools {
     }
 
     /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if self.record {
+            return self.given_recipe(b, known, &mut Map::default(), 0);
+        }
+        self.given_nodes(b, known)
+    }
+
+    /// [`Self::given`] through `b`'s recipe, so the result keeps one: restricting atoms to
+    /// constants commutes with every boolean operation, so the operands given `known` make
+    /// the same function.
+    fn given_recipe(&mut self, b: Bool, known: Bool, memo: &mut Map<Bool, Bool>, depth: usize) -> Bool {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = match self.recipes.get(&b).copied() {
+            Some(rc) if depth < RECIPE_DEPTH => {
+                let mut g = |x: Bool, s: &mut Self| s.given_recipe(x, known, memo, depth + 1);
+                match rc {
+                    Recipe::And(x, y) => {
+                        let (x, y) = (g(x, self), g(y, self));
+                        self.and(x, y)
+                    }
+                    Recipe::Or(x, y) => {
+                        let (x, y) = (g(x, self), g(y, self));
+                        self.or(x, y)
+                    }
+                    Recipe::Xor(x, y) => {
+                        let (x, y) = (g(x, self), g(y, self));
+                        self.xor(x, y)
+                    }
+                    Recipe::Not(x) => {
+                        let x = g(x, self);
+                        self.not(x)
+                    }
+                    Recipe::Ite(f, x, y) => {
+                        let (f, x, y) = (g(f, self), g(x, self), g(y, self));
+                        self.select(f, x, y)
+                    }
+                }
+            }
+            _ => self.given_nodes(b, known),
+        };
+        #[cfg(test)]
+        assert_eq!(r, self.given_nodes(b, known), "a recipe given what is known is the same function");
+        memo.insert(b, r);
+        r
+    }
+
+    fn given_nodes(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
+            let nx = self.ite(x, Bool::FALSE, Bool::TRUE);
             if self.implies(known, x) {
                 b = self.restrict(b, v, true, &mut Map::default());
             } else if self.implies(known, nx) {
@@ -1193,7 +1322,7 @@ impl<'a> Lanes<'a> {
                 } else {
                     let born = self.born(scc);
                     let u = self.b.atom(Atom::Uniform(scc), born);
-                    (self.b.ite(u, a, c), None)
+                    (self.b.select(u, a, c), None)
                 }
             }
             _ => {

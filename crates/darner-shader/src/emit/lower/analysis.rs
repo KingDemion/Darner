@@ -682,6 +682,18 @@ pub(super) fn lane_uniform(
     same
 }
 
+/// `DARNER_FIRSTLANE_UNIFORM` (on by default, `=0` off; keyed by the shader cache): a `v_readfirstlane`
+/// of a VGPR value every lane holds alike ([`lane_uniform`], without loads or LDS reads) is the
+/// lane's own value, so no `WaveReadLaneFirst` is emitted for it, in programs of any wave size.
+/// The console's compiler keeps values made of scalars in VGPRs and reads them back with
+/// `v_readfirstlane` (a march loop's constants, CS_Gather_Classified); the host's call is a
+/// cross-lane read the host compiler cannot move or drop. Exact: the first lane's value is every
+/// lane's. Not where threads past a dispatch count run (`partial_active`).
+pub(in crate::emit) fn firstlane_uniform_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FIRSTLANE_UNIFORM").is_none_or(|v| v != "0"))
+}
+
 /// `DARNER_UNIFORM_LOADS=1`: [`lane_uniform`] also takes what a buffer load reads from an
 /// address made of values every lane holds alike, so a `v_readfirstlane` of it needs no exchange
 /// of the two host waves (an LDS store and load between two group barriers). Only where every

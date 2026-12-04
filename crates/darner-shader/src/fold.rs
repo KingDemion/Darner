@@ -53,6 +53,18 @@ const SCC: u8 = 253;
 const TEMP_VGPRS: u16 = 2;
 const HOST_MAX_REGS: u16 = 255;
 
+/// Whether `v_movrels/d/sd_b32` are folded like any VALU instruction (`DARNER_FOLD_MOVREL`;
+/// on by default, `=0` off; part of the shader cache's key). M0 indexes from the encoded register, and
+/// the upper copy's encoded register is its twin (the VGPR base), so each copy reads and
+/// writes within its own half as long as the console's index stays within the console's
+/// VGPRs (the lowering's selects over the registers past it only ever pick the one M0 names).
+/// 12-03: lets `CS_WriteRasterClassificationResults` (33x host instructions in the
+/// halves-meeting form) fold.
+pub(crate) fn movrel_folded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FOLD_MOVREL").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
     2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
 }
@@ -1599,7 +1611,8 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
                     }
                     "v_pipeflush" | "v_clrexcp" => {}
                     _ => {
-                        if name.starts_with("v_interp") || name.starts_with("v_movrel") || name == "v_swaprel_b32" {
+                        let movrel = name.starts_with("v_movrel") || name == "v_swaprel_b32";
+                        if name.starts_with("v_interp") || (movrel && !(movrel_folded() && name != "v_swaprel_b32")) {
                             return Err(err("an interpolation or a relative register move"));
                         }
                         let mut t = Twin::default();
