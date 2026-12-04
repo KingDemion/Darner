@@ -2724,11 +2724,172 @@ fn cbv_byte_and_halfword_loads_read_the_addressed_bytes() {
     for (kind, input) in [(ResourceType::Srv, raw), (ResourceType::Cbv, View::Cbv(&data))] {
         let used = vec![table_buffer(kind, 0), table_buffer(ResourceType::Uav, 1)];
         let shader = build_table_typed_cs(&body, used).expect("lower");
-        let results = super::waterfall_tests::run(&shader, &[input, View::RawUav(16)]);
+        // (A constant buffer is read only where the slot's word says one is
+        // there, [`super::shader::VIEW_CONSTANT`].)
+        let strides = match kind {
+            ResourceType::Cbv if super::shader::cbv_slot_guard() => vec![super::shader::VIEW_CONSTANT, 1],
+            _ => Vec::new(),
+        };
+        let results = super::waterfall_tests::run_with_strides(&shader, &[input, View::RawUav(16)], &strides);
         assert!(!results.is_empty(), "no SM 6.6 device available");
-        for (backend, words) in results {
-            assert_eq!(words, expected, "{backend} {kind:?} readback");
+        for (backend, mut words) in results {
+            assert_eq!(words.remove(0), expected, "{backend} {kind:?} readback");
         }
+    }
+}
+
+/// Lanes a per-lane constant buffer load does not run for read row 0, not
+/// their own address: NVIDIA cards stop on a constant load past the view's
+/// size ("Invalid Constant Address LDC", 2026-12-04), and the load itself
+/// runs for every lane. Here inactive lanes hold byte 0xfff0: row 4095,
+/// inside the 4,096 rows a constant buffer can have but past the 256-byte
+/// view, as in the game (row 4095 of a 768-byte view), so only the lane
+/// select keeps them in. (`DARNER_CB_ROWS=0` runs the old load: on an RTX
+/// 4090 that lost the device, 2026-12-04.)
+#[test]
+fn cbv_loads_of_inactive_lanes_stay_inside_the_view() {
+    let mut expected = [0u32; 16];
+    expected[0] = 0xabcd;
+    for (backend, mut words) in inactive_lane_cbv_run(super::shader::VIEW_CONSTANT) {
+        assert_eq!(words.remove(0), expected.to_vec(), "{backend} readback");
+    }
+}
+
+/// A table entry whose slot word is not [`super::shader::VIEW_CONSTANT`]
+/// (here 0: a null view, or one no draw has made yet) reads zeros, without a
+/// constant load through it (`DARNER_CBV_SLOT_GUARD`).
+#[test]
+fn cbv_loads_read_zeros_where_the_slot_word_is_not_a_constant_view() {
+    if !super::shader::cbv_slot_guard() {
+        return;
+    }
+    for (backend, mut words) in inactive_lane_cbv_run(0) {
+        assert_eq!(words.remove(0), [0u32; 16].to_vec(), "{backend} readback");
+    }
+}
+
+/// Lane 0 reads byte 16 of a 256-byte constant buffer view at table[0],
+/// whose slot word is `word`; the other lanes skip the read holding byte
+/// 0xfff0. Each lane writes what it read to a raw UAV at table[1].
+fn inactive_lane_cbv_run(word: u32) -> Vec<(&'static str, Vec<Vec<u32>>)> {
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // constants at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // raw UAV at table[1]
+    body.extend([
+        0x340c_0082, // v_lshlrev_b32 v6, 2, v0
+        0x7e02_02ff, 0x0000_fff0, // v_mov_b32 v1, 0xfff0
+        0x7e04_0280, // v_mov_b32 v2, 0
+        0x7d84_0080, // v_cmp_eq_u32 vcc_lo, 0, v0
+        0xbe94_3c6a, // s_and_saveexec_b32 s20, vcc_lo
+        0x7e02_0290, // v_mov_b32 v1, 16
+        0xe030_1000, 0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+        0xbefe_0314, // s_mov_b32 exec_lo, s20
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0xe070_1000, 0x8003_0206, // buffer_store_dword v2, v6, s[12:15], 0 offen
+    ]);
+    let mut data = [0u32; 64]; // one 256-byte D3D12 CBV
+    data[4] = 0xabcd;
+    let used = vec![table_buffer(ResourceType::Cbv, 0), table_buffer(ResourceType::Uav, 1)];
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    // (`DARNER_CBV_SLOT_GUARD=0`: the shader reads no words.)
+    let strides = if super::shader::cbv_slot_guard() { vec![word, 1] } else { Vec::new() };
+    let results = super::waterfall_tests::run_with_strides(&shader, &[View::Cbv(&data), View::RawUav(16)], &strides);
+    assert!(!results.is_empty(), "no SM 6.6 device available");
+    results
+}
+
+/// A constant buffer view at a table entry the program computes is read
+/// where the word of the slot the load reads says
+/// [`super::shader::VIEW_CONSTANT`], by a scalar and a per-lane load, and
+/// gives zeros where it does not (`DARNER_CBV_SLOT_GUARD`). The table's
+/// first entry, another constant buffer view, has word 0: a guard that read
+/// its word would give zeros in the first run.
+#[test]
+fn cbv_loads_at_a_computed_table_entry_follow_that_slots_word() {
+    let mut expected = [0u32; 16];
+    expected[..8].fill(0xabcd);
+    for (backend, mut words) in computed_entry_cbv_run(super::shader::VIEW_CONSTANT) {
+        assert_eq!(words.remove(0), expected.to_vec(), "{backend} readback");
+    }
+    if !super::shader::cbv_slot_guard() {
+        return;
+    }
+    for (backend, mut words) in computed_entry_cbv_run(0) {
+        assert_eq!(words.remove(0), [0u32; 16].to_vec(), "{backend} readback, word 0");
+    }
+}
+
+/// Each lane reads byte 16 of the constant buffer view at table entry 2
+/// (slot word `word`) by `s_buffer_load_dword` and `buffer_load_dword`, the
+/// entry taken from a lane (64 + its id, the first lane's, as the SGPR
+/// offset of `s_load_dwordx4`: an address with a computed term), and writes
+/// both to a raw UAV at table[1]. (Entry 2 is declared a constant buffer:
+/// the per-lane load finds its kind at the address's constant part.)
+fn computed_entry_cbv_run(word: u32) -> Vec<(&'static str, Vec<Vec<u32>>)> {
+    let mut body = s_load_dwordx4_off(12, 4, 32).to_vec(); // raw UAV at table[1]
+    body.extend([
+        0x4a0e_00c0, // v_add_nc_u32 v7, 64, v0
+        0x7e0c_0507, // v_readfirstlane_b32 s6, v7
+        0xf408_0202, 0x0c00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6
+        0xf420_0404, 0xfa00_0010, // s_buffer_load_dword s16, s[8:11], 0x10
+        0x7e02_0290, // v_mov_b32 v1, 16
+        0xe030_1000, 0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+        0x7e06_0210, // v_mov_b32 v3, s16
+        0x340c_0083, // v_lshlrev_b32 v6, 3, v0
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0xe074_1000, 0x8003_0206, // buffer_store_dwordx2 v[2:3], v6, s[12:15], 0 offen
+    ]);
+    let mut first = [0u32; 64];
+    first[4] = 0x1234;
+    let mut data = [0u32; 64]; // one 256-byte D3D12 CBV
+    data[4] = 0xabcd;
+    let used = vec![table_buffer(ResourceType::Cbv, 0), table_buffer(ResourceType::Uav, 1), table_buffer(ResourceType::Cbv, 2)];
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    let strides = if super::shader::cbv_slot_guard() { vec![0, 1, word] } else { Vec::new() };
+    let views = [View::Cbv(&first), View::RawUav(16), View::Cbv(&data)];
+    let results = super::waterfall_tests::run_with_strides(&shader, &views, &strides);
+    assert!(!results.is_empty(), "no SM 6.6 device available");
+    results
+}
+
+/// Constant reads at row 4096 and past (byte 0x10000 on) give 0 on every
+/// backend, WARP too (`DARNER_CB_ROWS`), through a real constant buffer view
+/// whose word is [`super::shader::VIEW_CONSTANT`]: a scalar load at a fixed
+/// offset, one at an offset the program computes, and a per-lane one. Row 0
+/// of the view, read beside them, gives its bytes (a clamp to row 0 that
+/// kept them would show).
+#[test]
+fn cbv_rows_past_4095_read_zeros() {
+    // (Off, the reads reach past the view: an NVIDIA card stops.)
+    if !super::shader::cb_rows_bounded() {
+        return;
+    }
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // constants at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // raw UAV at table[1]
+    body.extend([
+        0x340e_0082, // v_lshlrev_b32 v7, 2, v0
+        0x4a02_0eff, 0x0001_0000, // v_add_nc_u32 v1, 0x10000, v7
+        0x7e0c_0501, // v_readfirstlane_b32 s6, v1
+        0xe030_1000, 0x8002_0201, // buffer_load_dword v2, v1, s[8:11], 0 offen
+        0xf420_0404, 0xfa01_0000, // s_buffer_load_dword s16, s[8:11], 0x10000
+        0xf420_0444, 0x0c00_0000, // s_buffer_load_dword s17, s[8:11], s6
+        0xf420_0484, 0xfa00_0000, // s_buffer_load_dword s18, s[8:11], 0
+        0x7e06_0210, // v_mov_b32 v3, s16
+        0x7e08_0211, // v_mov_b32 v4, s17
+        0x7e0a_0212, // v_mov_b32 v5, s18
+        0x340c_0084, // v_lshlrev_b32 v6, 4, v0
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0xe078_1000, 0x8003_0206, // buffer_store_dwordx4 v[2:5], v6, s[12:15], 0 offen
+    ]);
+    let mut data = [0u32; 64]; // one 256-byte D3D12 CBV
+    data[0] = 0x1111;
+    let used = vec![table_buffer(ResourceType::Cbv, 0), table_buffer(ResourceType::Uav, 1)];
+    let shader = build_table_typed_cs(&body, used).expect("lower");
+    let strides = if super::shader::cbv_slot_guard() { vec![super::shader::VIEW_CONSTANT, 1] } else { Vec::new() };
+    let results = super::waterfall_tests::run_with_strides(&shader, &[View::Cbv(&data), View::RawUav(16)], &strides);
+    assert!(!results.is_empty(), "no SM 6.6 device available");
+    let expected: Vec<u32> = (0..4).flat_map(|_| [0, 0, 0, 0x1111]).collect();
+    for (backend, mut words) in results {
+        assert_eq!(words.remove(0), expected, "{backend} readback");
     }
 }
 
