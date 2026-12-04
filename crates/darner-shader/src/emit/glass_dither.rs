@@ -1,7 +1,7 @@
-﻿//! \`DARNER_GLASS_DITHER_OFF=1\`: the house window glass program (container
+﻿//! `DARNER_GLASS_DITHER_OFF=1`: the house window glass program (container
 //! hash b37565055f2f7d3b) picks a neighboring light-grid cell per pixel from
-//! its lane number plus the frame counter (\`v_mbcnt_lo_u32_b32\` at 0x5730,
-//! \`v_add_nc_u32 v57, s63, v57\` at 0x574c). Its pixel waves are 32 lanes on
+//! its lane number plus the frame counter (`v_mbcnt_lo_u32_b32` at 0x5730,
+//! `v_add_nc_u32 v57, s63, v57` at 0x574c). Its pixel waves are 32 lanes on
 //! the console and 64 on the host, where the lane number comes out the same
 //! for the upper half of each wave, so half the rows took one cell and half
 //! another, flipping every frame: dark stripes on the glass every other frame.
