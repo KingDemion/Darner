@@ -7,7 +7,7 @@
 //! another, flipping every frame: dark stripes on the glass every other frame.
 //! With the switch, that sum is 0, so every pixel reads the same cell every
 //! frame (the console's per-pixel dither is lost). Found by pinning the sum in
-//! a running game. Off by default.
+//! a running game. On by default; set DARNER_GLASS_DITHER_OFF=0 to retain native dither.
 
 use std::cell::Cell;
 
@@ -20,7 +20,7 @@ thread_local! {
 }
 
 fn on() -> bool {
-    std::env::var("DARNER_GLASS_DITHER_OFF").is_ok_and(|v| v == "1")
+    !std::env::var("DARNER_GLASS_DITHER_OFF").is_ok_and(|v| v == "0")
 }
 
 /// Whether the switch applies to this program.
