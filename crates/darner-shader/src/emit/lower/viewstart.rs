@@ -2,7 +2,7 @@
 //! prefix outside the console view and use its logical extent for bounds.
 
 use super::{Attr, Bin, Lower, RootType, Source, Tag, V, pred};
-use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, raw_views, view_heap_limit, view_start_remainder};
+use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_START_MASK, VIEW_START_OUTSIDE, VIEW_START_SHIFT, raw_views, view_heap_limit, view_start_fast, view_start_remainder};
 
 pub(super) struct ViewSlot {
     srv: u8,
@@ -96,6 +96,12 @@ impl Lower<'_> {
             return Some(bounds);
         }
         let bias = self.view_bias(h, src)?;
+        if view_start_fast() {
+            // (The size is not asked: [`Lower::view_byte`] only adds the bias.)
+            let none = self.s.m.i32(0);
+            self.view_bounds.insert(h, (bias, none));
+            return Some((bias, none));
+        }
         let &ViewSlot { physical, twin, props, per_lane, .. } = self.view_slots.get(&h)?;
         // AMD drivers can crash when size and accesses share a uniform heap handle.
         let query = if per_lane { h } else { self.size_heap_handle(physical, props, twin) };
@@ -117,6 +123,11 @@ impl Lower<'_> {
         let delta_word = self.s.m.i32(delta);
         let byte = if delta == 0 { addr } else { self.s.m.bin(c, Bin::Add, addr, delta_word) };
         let Some((bias, logical)) = bounds else { return byte };
+        if view_start_fast() {
+            // The widened view ends where the console view ends: the card's
+            // bounds check keeps the access inside it (`view_start_fast`).
+            return self.s.m.bin(c, Bin::Add, byte, bias);
+        }
         let zero = self.s.m.i32(0);
         let width = self.s.m.i32(delta + size);
         let long_enough = self.s.m.cmp(c, pred::IUGE, logical, width);

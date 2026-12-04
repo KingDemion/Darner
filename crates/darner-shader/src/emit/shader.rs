@@ -48,6 +48,19 @@ pub fn view_start_remainder() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_REMAINDER").is_none_or(|v| v != "0"))
 }
+
+/// An access through a view that carries a start remainder only adds it (on
+/// by default; `DARNER_VIEW_START_FAST=0`: the checked lowering). The host's
+/// widened view already ends where the console view ends
+/// (`descriptor/host/viewstart.rs`, `window`), so the card's own bounds check
+/// keeps reads and writes inside it; the shader then needs neither the view's
+/// size (a `getDimensions` per view) nor the extent check and its selects on
+/// every access. RTX 2080 Ti, house save, Series S 2560x1440 DLSS Performance,
+/// hardware ray tracing: the card's frame 54.2 -> 51.6 ms.
+pub fn view_start_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_VIEW_START_FAST").is_none_or(|v| v != "0"))
+}
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
