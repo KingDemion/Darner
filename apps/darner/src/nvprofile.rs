@@ -388,7 +388,7 @@ pub fn first_launch() {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE, WAIT_OBJECT_0,
+        GetExitCodeProcess, WaitForSingleObject, INFINITE,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS,
@@ -465,7 +465,7 @@ pub fn first_launch() {
     let read = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
     // SAFETY: this process handle is no longer needed.
     unsafe { CloseHandle(info.hProcess) };
-    if waited == WAIT_OBJECT_0 && read != 0 && exit_code == 0 {
+    if waited == 0 && read != 0 && exit_code == 0 {
         let _ = std::fs::write(&marker, "configured\r\n");
         println!("NVIDIA shader heap profile configured to 2048 MiB.");
     } else {
