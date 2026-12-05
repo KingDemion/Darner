@@ -3291,7 +3291,7 @@ const GROUP: usize = 64;
 /// ([`scatter`]: [`GROUP`] pages under the locks at once, their system
 /// calls side by side) while the views of the page-mapping copies alone are
 /// kept in the books (`DARNER_SCATTER_GROUPS=1`; off by default: then a
-/// page at a time, through [`XMemMapPhysicalPages`], as before).
+/// page at a time, through [`XMemMapPhysicalPages`], when `DARNER_SCATTER_GROUPS=0`).
 ///
 /// Why: `DARNER_SOFT_VIEWS=copies` is play's default, and with any views
 /// kept in the books [`side_by_side`] is 1, so the title's scatter calls,
@@ -3302,7 +3302,7 @@ const GROUP: usize = 64;
 /// in the books (`pool`, `1`), which are noted one after the other.
 fn scatter_groups() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("DARNER_SCATTER_GROUPS").is_some_and(|v| v == "1") && soft_views() & SOFT_POOL == 0 && !lazy_views()
+        !std::env::var_os("DARNER_SCATTER_GROUPS").is_some_and(|v| v == "0") && soft_views() & SOFT_POOL == 0 && !lazy_views()
     });
     *ON
 }
@@ -3567,7 +3567,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
 
 /// Whether [`change`] tells the GPU side of a group's pages in runs of
 /// neighbouring addresses, once each, rather than a page at a time
-/// (`DARNER_MAP_NOTES_JOINED=1`; off by default: a page at a time, as
+/// (`DARNER_MAP_NOTES_JOINED=0` disables it; on by default):
 /// before): that they are unmapped (before any of them goes, as before),
 /// that they are mapped anew and what they show (after all of them are
 /// there; what they show in one run of a section's consecutive pages).
@@ -3578,7 +3578,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
 /// notes 6.6% of the title's streaming thread, a page at a time.
 fn notes_joined() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("DARNER_MAP_NOTES_JOINED").is_some_and(|v| v == "1"));
+        LazyLock::new(|| !std::env::var_os("DARNER_MAP_NOTES_JOINED").is_some_and(|v| v == "0"));
     *ON
 }
 
@@ -3613,7 +3613,7 @@ fn joined_views(mut pages: Vec<(usize, usize, u64)>) -> Vec<(usize, usize, usize
 
 /// Whether the views of single pages that the title's scatter calls unmap
 /// (page number 0, in groups: [`scatter`]) are unmapped on another thread,
-/// later (`DARNER_UNMAP_BEHIND=1`; off by default: in the call, as before).
+/// later (`DARNER_UNMAP_BEHIND=0` disables it; on by default).
 /// They leave our books and the GPU side is told of them in the call, as
 /// before; the host's view stays until a thread of ours unmaps it (telling
 /// the GPU side again, under the change of mapping, so that nothing it did
@@ -3632,7 +3632,7 @@ fn joined_views(mut pages: Vec<(usize, usize, u64)>) -> Vec<(usize, usize, usize
 /// 53% of what was left of its scatter calls was `UnmapViewOfFile2`.
 fn unmap_behind() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("DARNER_UNMAP_BEHIND").is_some_and(|v| v == "1"));
+        LazyLock::new(|| !std::env::var_os("DARNER_UNMAP_BEHIND").is_some_and(|v| v == "0"));
     *ON
 }
 
