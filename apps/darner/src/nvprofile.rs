@@ -379,6 +379,100 @@ pub fn remove() -> Result<()> {
     Ok(())
 }
 
+
+/// On the first normal launch, configure the 2 GiB shader heap for Darner.
+/// The driver may require administrator rights to save its profile, so the
+/// same executable is relaunched through UAC. A declined prompt is remembered;
+/// users can still run `darner nv-profile` themselves later.
+pub fn first_launch() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let Ok(home) = crate::play::home() else { return };
+    let marker = home.join("nv-profile-first-launch");
+    if marker.exists() {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else { return };
+    let own = program.file_name().map(|name| name.to_string_lossy().into_owned());
+    let exes = exe_names(own.as_deref(), &[]);
+
+    // Reading the driver settings needs no elevation. Skip machines without
+    // a working NVIDIA DRS API, and avoid asking again if the profile is
+    // already at the requested size (for example, set with Profile Inspector).
+    let Ok(drs) = Drs::open() else { return };
+    let configured = exes.iter().all(|exe| {
+        drs.profile_of(exe).ok().flatten().is_some_and(|(profile, _)| {
+            drs.heap(profile).ok().flatten() == Some(bytes_of(2048))
+        })
+    });
+    drop(drs);
+    if configured {
+        let _ = std::fs::create_dir_all(&home);
+        let _ = std::fs::write(&marker, "already configured\r\n");
+        return;
+    }
+
+    if let Err(error) = std::fs::create_dir_all(&home) {
+        println!("NVIDIA shader heap profile was not configured: {error}");
+        return;
+    }
+    println!("Windows will ask for permission to set NVIDIA's shader heap to 2048 MiB for Darner.");
+    let wide = |value: &std::ffi::OsStr| value.encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let (verb, file, parameters) = (
+        "runas\0".encode_utf16().collect::<Vec<_>>(),
+        wide(program.as_os_str()),
+        "nv-profile --mb 2048\0".encode_utf16().collect::<Vec<_>>(),
+    );
+    // SAFETY: zero is a valid initial state for SHELLEXECUTEINFOW; every
+    // pointer below remains alive until ShellExecuteExW returns.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = parameters.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // SAFETY: the structure and its strings are valid for the duration of the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        // ERROR_CANCELLED means the user declined UAC. Remember that choice
+        // instead of showing the same prompt on every subsequent start.
+        let error = unsafe { GetLastError() };
+        if error == ERROR_CANCELLED {
+            let _ = std::fs::write(&marker, "UAC declined; run darner nv-profile to retry\r\n");
+            println!("NVIDIA shader heap setup skipped. Run `darner nv-profile` later to configure it.");
+        } else {
+            println!("Could not start the elevated NVIDIA profile setup (Windows error {error}).");
+        }
+        return;
+    }
+
+    if info.hProcess.is_null() {
+        println!("Windows started the NVIDIA profile setup without returning a process handle.");
+        return;
+    }
+    let mut exit_code = 1u32;
+    // SAFETY: ShellExecuteExW returned this process handle; wait for its exit,
+    // read its status, then close the handle.
+    let waited = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+    let read = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
+    // SAFETY: this process handle is no longer needed.
+    unsafe { CloseHandle(info.hProcess) };
+    if waited == WAIT_OBJECT_0 && read != 0 && exit_code == 0 {
+        let _ = std::fs::write(&marker, "configured\r\n");
+        println!("NVIDIA shader heap profile configured to 2048 MiB.");
+    } else {
+        println!("NVIDIA shader heap setup did not complete successfully (exit code {exit_code}); Darner will continue starting.");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
