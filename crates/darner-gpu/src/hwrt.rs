@@ -2061,7 +2061,6 @@ impl Drop for HostAs {
 /// heap the tree of the BLAS placed there before. Such a request is built anew instead, as
 /// one that matches no source. (Dozens a minute on an RX 7900 XTX in play. On their own they were
 /// not the cause of the "device hung" seen there with hardware RT.)
-fn refit_sources_built() -> bool {
 // ---------------------------------------------------------------------------
 // Compaction of the BLASes that stay as built (DARNER_HW_RT_COMPACT)
 // ---------------------------------------------------------------------------
@@ -2362,6 +2361,7 @@ fn compact_line(mgr: &HwRtManager) {
     );
 }
 
+fn refit_sources_built() -> bool {
     let on = crate::toggled!("DARNER_HW_RT_REFIT_BUILT");
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
