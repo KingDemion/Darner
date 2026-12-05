@@ -1205,6 +1205,7 @@ fn players_own(key: &str) -> bool {
         "DARNER_AMBIENT_SPECULAR",
         "DARNER_AMBIENT_AIR",
         "DARNER_WATER_LIGHT",
+        "DARNER_REFLECTION_RESOLUTION",
         "DARNER_SHADOW_LIFT",
         "DARNER_PROBE_NEUTRAL",
         // (Saved by F1 rows too: the v2 question took them away, codeberg #80.)
@@ -4191,6 +4192,17 @@ DARNER_MENU_S_RES=360
         assert_eq!(s.get("DARNER_NATIVE_1440P").map(String::as_str), Some("1"));
         assert_eq!(s.get("DARNER_MENU_S_OUT").map(String::as_str), Some("1440"));
         assert!(!s.contains_key(NO_DLSS_NOTE));
+    }
+
+    #[test]
+    fn saved_reflection_resolution_reaches_the_launcher() {
+        let key = "DARNER_REFLECTION_RESOLUTION";
+        let full = parse_menu("DARNER_REFLECTION_RESOLUTION=full\r\n");
+        let half = parse_menu("DARNER_REFLECTION_RESOLUTION=\r\n");
+        let (settings_full, _) = settings(&options(), &full, None);
+        let (settings_half, _) = settings(&options(), &half, None);
+        assert_eq!(settings_full.get(key).map(String::as_str), Some("full"));
+        assert!(!settings_half.contains_key(key));
     }
 
     #[test]

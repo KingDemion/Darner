@@ -15,6 +15,8 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
+    /// Resolution shifts for full-size ray-traced reflections.
+    pub full_resolution_reflections: &'static [CodePatch],
     /// The RPF9 archive the title opens first during its start, beside the executable.
     pub startup_archive: &'static str,
     /// The archives beside the executable, by name.
@@ -108,6 +110,9 @@ pub struct CodePatch {
 /// `mov eax, 6; ret`: the upscaler a Series X uses.
 const UPSCALER_6: &[u8] = &[0xb8, 0x06, 0x00, 0x00, 0x00, 0xc3];
 
+const HALF_REFLECTION_SHIFTS: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 1];
+const FULL_REFLECTION_SHIFTS: &[u8] = &[0; HALF_REFLECTION_SHIFTS.len()];
+
 /// Builds we support.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Xbox Series master",
@@ -136,6 +141,26 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             rva: 0x540_0190,
             expect: &[0x48, 0x83, 0xec, 0x28, 0x48, 0x8b],
             write: UPSCALER_6,
+        },
+    ],
+    full_resolution_reflections: &[
+        CodePatch {
+            name: "reflection profile 0 resolution",
+            rva: 0x6b4d780,
+            expect: HALF_REFLECTION_SHIFTS,
+            write: FULL_REFLECTION_SHIFTS,
+        },
+        CodePatch {
+            name: "reflection profile 1 resolution",
+            rva: 0x6b4d880,
+            expect: HALF_REFLECTION_SHIFTS,
+            write: FULL_REFLECTION_SHIFTS,
+        },
+        CodePatch {
+            name: "reflection profile 2 resolution",
+            rva: 0x6b4d980,
+            expect: HALF_REFLECTION_SHIFTS,
+            write: FULL_REFLECTION_SHIFTS,
         },
     ],
     startup_archive: "appdata0.rpf",
@@ -277,7 +302,7 @@ mod tests {
                 identify(&build.blake3.to_uppercase()).map(|b| b.label),
                 Some(build.label)
             );
-            for patch in build.patches {
+            for patch in build.patches.iter().chain(build.full_resolution_reflections) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
