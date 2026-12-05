@@ -4005,7 +4005,7 @@ impl HwRtManager {
         let mut swaps: Vec<(Arc<HostAs>, Arc<HostAs>)> = Vec::with_capacity(go.len());
         for (old, compacted, _) in go {
             let width = compacted.max(256).next_multiple_of(256);
-            let Ok(buffer) = create_blas_buffer(&self.device, width) else {
+            let Ok(buffer) = create_blas_buffer(&self.device, width, false) else {
                 COMPACT[10].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
@@ -4026,6 +4026,8 @@ impl HwRtManager {
                 num_descs: old.num_descs,
                 refs: Mutex::new(None),
                 memory: Some(Arc::new(BlasMemory::new(width, &LEDGER))),
+                built: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                copied: std::sync::atomic::AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 compacted: true,
                 // (Given the addresses it takes over, below.)
