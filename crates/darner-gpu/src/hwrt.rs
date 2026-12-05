@@ -2098,10 +2098,10 @@ fn refit_sources_built() -> bool {
 // yet submitted. The units given back go to the next BLASes; a heap emptied
 // by it is given back only where empty heaps are (not on `main` yet).
 
-/// `DARNER_HW_RT_COMPACT=1` (off by default; being measured): the BLASes that
-/// stay as built are compacted by the host (above). Unset: nothing of it runs.
+/// `DARNER_HW_RT_COMPACT` (on unless `0`): compact eligible BLASes that stay
+/// as built. Set to `0` to disable host compaction.
 fn compact_on() -> bool {
-    crate::asked_for!("DARNER_HW_RT_COMPACT")
+    crate::toggled!("DARNER_HW_RT_COMPACT")
 }
 
 /// Frames a BLAS waits, its compacted size known, before it is compacted:
