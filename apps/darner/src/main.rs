@@ -706,7 +706,10 @@ fn main() -> Result<()> {
         let named_cache = darner_core::folders::cache_named();
         let own_console = play::console_is_ours();
         let done = play::one_at_a_time()
-            .and_then(|()| play::prepare(options))
+            .and_then(|()| {
+                nvprofile::first_launch();
+                play::prepare(options)
+            })
             .inspect_err(play::record_startup_error)
             .and_then(|ready| {
             // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
