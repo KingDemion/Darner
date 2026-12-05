@@ -2382,6 +2382,16 @@ fn apply_title_patches(
             names.push(p.name.to_owned());
         }
     }
+    if std::env::var("DARNER_REFLECTION_RESOLUTION").as_deref() == Ok("full") {
+        let reflection_patches = build.map_or(&[][..], |b| b.full_resolution_reflections);
+        if reflection_patches.is_empty() {
+            println!("title patch    Full reflection resolution requires a supported title build");
+        }
+        for p in reflection_patches {
+            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
+            names.push(p.name.to_owned());
+        }
+    }
     let spec = std::env::var("DARNER_TITLE_PATCH").unwrap_or_default();
     for one in spec.split(',').filter(|p| !p.trim().is_empty()) {
         let parts: Vec<&str> = one.split(':').collect();
