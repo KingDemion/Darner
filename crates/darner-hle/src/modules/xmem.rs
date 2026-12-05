@@ -860,6 +860,8 @@ pub extern "system" fn XMemVirtualQuery(
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // A lazy view is committed memory to the title.
     materialize_for(address as usize, 1, Touch::TitleCall);
+    // A view unmapped behind is not there to the title.
+    behind::settle(address as usize, 1);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -2723,7 +2725,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 
 /// [`XMemMapPhysicalPagesScatter`], within `darner_gpu::title_memory_freed_gathered`.
 fn scatter_pages(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
-    if side_by_side() > 1 && n > 1 {
+    if (side_by_side() > 1 || scatter_groups()) && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -2888,6 +2890,7 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
 fn one_placeholder(physical: &mut Physical, base: usize, len: usize) -> bool {
     // (`VirtualFree`'s flag to join placeholders; not in windows-sys.)
     const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+    behind::settle(base, len);
     if physical.holes.get(&base) == Some(&len) {
         return true;
     }
@@ -3284,6 +3287,26 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
 /// Pages changed under the locks at once.
 const GROUP: usize = 64;
 
+/// Whether a scatter call of the title's changes its pages in groups
+/// ([`scatter`]: [`GROUP`] pages under the locks at once, their system
+/// calls side by side) while the views of the page-mapping copies alone are
+/// kept in the books (`DARNER_SCATTER_GROUPS=1`; off by default: then a
+/// page at a time, through [`XMemMapPhysicalPages`], as before).
+///
+/// Why: `DARNER_SOFT_VIEWS=copies` is play's default, and with any views
+/// kept in the books [`side_by_side`] is 1, so the title's scatter calls,
+/// whose own views are the host's, went a page at a time, each page taking
+/// and giving back both locks and telling the GPU side of its change
+/// alone (run st1-prof: the title's streaming thread half its time in
+/// these calls, the frames waiting for it). Not with the title's own views
+/// in the books (`pool`, `1`), which are noted one after the other.
+fn scatter_groups() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("DARNER_SCATTER_GROUPS").is_some_and(|v| v == "1") && soft_views() & SOFT_POOL == 0 && !lazy_views()
+    });
+    *ON
+}
+
 /// How many threads map a group of pages side by side (`DARNER_MAP_THREADS`;
 /// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
 /// mapping takes little of the time, [`WIDE`] while the title streams as fast
@@ -3359,6 +3382,9 @@ impl Drop for Busy {
     fn drop(&mut self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
+        if unmap_behind() {
+            behind::LAST_CALL.store(now.saturating_duration_since(*behind::EPOCH).as_nanos() as u64, Ordering::Relaxed);
+        }
         let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
         let window = now - *began.get_or_insert(self.0);
@@ -3392,15 +3418,21 @@ struct Op {
     had: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
     own: bool,
+    /// The view of this page alone goes on another thread, later
+    /// ([`unmap_behind`]): nothing for [`Op::run`] to do.
+    behind: bool,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, slice, had: false, own: false, behind: false }
     }
 
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
+        if self.behind {
+            return true;
+        }
         if self.had {
             // SAFETY: a view we mapped; it becomes a placeholder again.
             let gone = counted(Call::Unmap, || unsafe {
@@ -3427,6 +3459,11 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    let joined = notes_joined();
+    // What the GPU side is told is unmapped, then mapped ([`notes_joined`]).
+    let mut unmapping: Vec<(usize, usize)> = Vec::new();
+    let mut remapped: Vec<(usize, usize)> = Vec::new();
+    let mut views: Vec<(usize, usize, u64)> = Vec::new();
     for op in &mut ops {
         let there = physical
             .views
@@ -3440,7 +3477,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 real_gone(op.at);
-                darner_gpu::title_memory_unmapping(op.at, PAGE);
+                if joined {
+                    unmapping.push((op.at, PAGE));
+                } else {
+                    darner_gpu::title_memory_unmapping(op.at, PAGE);
+                }
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
                     // Only in our books: its own placeholder is there.
@@ -3452,6 +3493,15 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     op.own = true;
                     continue;
                 }
+                if op.slice.is_none() && unmap_behind() {
+                    // Gone from the books now; the host's view on another
+                    // thread, later ([`unmap_behind`]).
+                    op.behind = true;
+                    physical.holes.insert(op.at, PAGE);
+                    darner_gpu::stream_retire::record_unmapped(op.at, PAGE);
+                    behind::put(op.at);
+                    continue;
+                }
                 (op.had, op.own) = (true, lean());
             }
             // Part of a larger view.
@@ -3460,7 +3510,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             None => {}
         }
-        if op.had {
+        if op.had || op.behind {
             continue;
         }
         op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
@@ -3472,6 +3522,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
+    // Before any page goes, as each was told before.
+    for (at, len) in joined_ranges(unmapping) {
+        darner_gpu::title_memory_unmapping(at, len);
+    }
     let done = pool::all(ops);
     let mut ok = true;
     for (op, done) in done {
@@ -3479,8 +3533,13 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some(slice) if done => {
                 // As in `map`.
                 shown_mut().note(op.at, PAGE, &slice);
-                darner_gpu::title_memory_remapped(op.at, PAGE);
-                darner_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                if joined {
+                    remapped.push((op.at, PAGE));
+                    views.push((op.at, slice.section.handle as usize, (slice.index * PAGE) as u64));
+                } else {
+                    darner_gpu::title_memory_remapped(op.at, PAGE);
+                    darner_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                }
                 real_noted(op.at, PAGE, &slice);
                 darner_gpu::stream_retire::record_mapped(
                     op.at,
@@ -3497,7 +3556,297 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             _ => ok &= done,
         }
     }
+    for (at, len) in joined_ranges(remapped) {
+        darner_gpu::title_memory_remapped(at, len);
+    }
+    for (at, len, section, offset) in joined_views(views) {
+        darner_gpu::title_memory_view(at, len, section, offset);
+    }
     ok
+}
+
+/// Whether [`change`] tells the GPU side of a group's pages in runs of
+/// neighbouring addresses, once each, rather than a page at a time
+/// (`DARNER_MAP_NOTES_JOINED=1`; off by default: a page at a time, as
+/// before): that they are unmapped (before any of them goes, as before),
+/// that they are mapped anew and what they show (after all of them are
+/// there; what they show in one run of a section's consecutive pages).
+///
+/// Why: each telling takes the guards' lock and others (the texture
+/// records, the in-place tables), and a scatter call's pages lie side by
+/// side as a rule; run st1-prof had the guards' lock 7.8% and the changes'
+/// notes 6.6% of the title's streaming thread, a page at a time.
+fn notes_joined() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_MAP_NOTES_JOINED").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// `ranges` (`(at, len)`), in address order, neighbours and overlaps
+/// joined.
+fn joined_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (at, len) in ranges {
+        match out.last_mut() {
+            Some((first, n)) if at <= *first + *n => *n = (*n).max(at + len - *first),
+            _ => out.push((at, len)),
+        }
+    }
+    out
+}
+
+/// Pages that show `(at, section, offset)` each, in address order, joined
+/// where neighbouring addresses show a section's neighbouring pages:
+/// `(at, len, section, offset)`.
+fn joined_views(mut pages: Vec<(usize, usize, u64)>) -> Vec<(usize, usize, usize, u64)> {
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize, usize, u64)> = Vec::with_capacity(pages.len());
+    for (at, section, offset) in pages {
+        match out.last_mut() {
+            Some((first, len, s, o)) if *first + *len == at && *s == section && *o + *len as u64 == offset => *len += PAGE,
+            _ => out.push((at, PAGE, section, offset)),
+        }
+    }
+    out
+}
+
+/// Whether the views of single pages that the title's scatter calls unmap
+/// (page number 0, in groups: [`scatter`]) are unmapped on another thread,
+/// later (`DARNER_UNMAP_BEHIND=1`; off by default: in the call, as before).
+/// They leave our books and the GPU side is told of them in the call, as
+/// before; the host's view stays until a thread of ours unmaps it (telling
+/// the GPU side again, under the change of mapping, so that nothing it did
+/// with the old view in between stays), or until anything of ours maps,
+/// cuts or asks about those addresses, which unmaps it first there
+/// ([`behind::settle`]), as do the title's own queries and frees. The
+/// thread takes its turns (16 views, under the change of mapping, which
+/// the title's next call waits for) when the title's mapping calls have
+/// rested for 2 ms, or whatever they do once more than 8,192 are left.
+///
+/// Why: in run st1-stream the title unmapped 148,366 views and mapped
+/// 215,003; an unmapping took 27 us (3.96 s in all), a mapping 6 us, on
+/// the title's streaming thread, which the frames wait for in the stretch
+/// where it streams. Profile st3-prof (with the two trials before this and
+/// the RT tables left once a scatter call, as #334 does):
+/// 53% of what was left of its scatter calls was `UnmapViewOfFile2`.
+fn unmap_behind() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_UNMAP_BEHIND").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// The views [`unmap_behind`] leaves for later, and the thread that unmaps them.
+mod behind {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, LazyLock, Mutex};
+
+    use super::PAGE;
+
+    /// Where one stands.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Stage {
+        /// Waits for the thread.
+        Queued,
+        /// Being unmapped (by the thread, or by a caller of [`settle`]).
+        Going,
+    }
+
+    /// The views left: by address; and the order they came in.
+    #[derive(Default)]
+    pub(super) struct Left {
+        pub(super) at: BTreeMap<usize, Stage>,
+        pub(super) order: VecDeque<usize>,
+    }
+
+    impl Left {
+        pub(super) fn put(&mut self, at: usize) {
+            if self.at.insert(at, Stage::Queued).is_none() {
+                self.order.push_back(at);
+            }
+        }
+
+        /// Those queued in `[at, at + len)`, now going (the caller's to
+        /// unmap); and whether any there are going already (someone
+        /// else's: wait).
+        pub(super) fn take_in(&mut self, at: usize, len: usize) -> (Vec<usize>, bool) {
+            let end = at.saturating_add(len.max(1));
+            let mut taken = Vec::new();
+            let mut going = false;
+            for (&view, stage) in self.at.range(at.saturating_sub(PAGE - 1)..end) {
+                if view + PAGE <= at {
+                    continue;
+                }
+                match stage {
+                    Stage::Queued => taken.push(view),
+                    Stage::Going => going = true,
+                }
+            }
+            for &view in &taken {
+                self.at.insert(view, Stage::Going);
+            }
+            (taken, going)
+        }
+
+        /// Those of `views` still queued, now going.
+        pub(super) fn take_these(&mut self, views: &[usize]) -> Vec<usize> {
+            let mut taken = Vec::new();
+            for &at in views {
+                if let Some(stage) = self.at.get_mut(&at)
+                    && *stage == Stage::Queued
+                {
+                    *stage = Stage::Going;
+                    taken.push(at);
+                }
+            }
+            taken
+        }
+
+        /// The next `n` still queued, in order, left queued.
+        pub(super) fn peek(&self, n: usize) -> Vec<usize> {
+            self.order.iter().copied().filter(|at| self.at.get(at) == Some(&Stage::Queued)).take(n).collect()
+        }
+
+        /// `views` are unmapped.
+        pub(super) fn gone(&mut self, views: &[usize]) {
+            for at in views {
+                self.at.remove(at);
+            }
+            // (Those taken by [`take_in`] stay in `order` until they reach
+            // its front; nothing is queued there twice: [`put`] only adds
+            // what is not there.)
+            while self.order.front().is_some_and(|at| !self.at.contains_key(at)) {
+                self.order.pop_front();
+            }
+        }
+    }
+
+    static LEFT: LazyLock<(Mutex<Left>, Condvar)> = LazyLock::new(Default::default);
+    /// How many views are left, for a quick look.
+    static N: AtomicUsize = AtomicUsize::new(0);
+    /// Views unmapped a turn of the thread.
+    const TURN: usize = 16;
+    /// How long the title's mapping calls must have rested before the
+    /// thread takes a turn: a turn holds the change of mapping, which the
+    /// title's next call waits for.
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(2);
+    /// Views left over which the thread takes its turns whatever the title does.
+    const MOST: usize = 8192;
+
+    /// When the title's last mapping call ended (`super::Busy`), in
+    /// nanoseconds since [`EPOCH`].
+    pub(super) static LAST_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub(super) static EPOCH: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+    /// Whether the title's mapping calls have rested for [`QUIET`].
+    fn quiet() -> bool {
+        let now = EPOCH.elapsed().as_nanos() as u64;
+        now.saturating_sub(LAST_CALL.load(Ordering::Relaxed)) >= QUIET.as_nanos() as u64
+    }
+
+    fn left() -> std::sync::MutexGuard<'static, Left> {
+        LEFT.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The host's view of the page at `at` is to be unmapped, later.
+    pub(super) fn put(at: usize) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let started = std::thread::Builder::new().name("darner-unmap-behind".into()).spawn(serve).is_ok();
+            tracing::info!(started, "views the title unmaps are unmapped on a thread of ours, later (DARNER_UNMAP_BEHIND)");
+        });
+        left().put(at);
+        N.fetch_add(1, Ordering::AcqRel);
+        LEFT.1.notify_all();
+    }
+
+    /// Unmaps the views left in `[at, at + len)` now, or waits for the
+    /// thread that is unmapping them.
+    pub(super) fn settle(at: usize, len: usize) {
+        if N.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut left = left();
+        loop {
+            let (taken, going) = left.take_in(at, len);
+            if !taken.is_empty() {
+                drop(left);
+                for &view in &taken {
+                    unmap(view);
+                }
+                left = self::left();
+                left.gone(&taken);
+                N.fetch_sub(taken.len(), Ordering::AcqRel);
+                LEFT.1.notify_all();
+                continue;
+            }
+            if !going {
+                return;
+            }
+            left = LEFT.1.wait(left).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn unmap(at: usize) {
+        use super::{GetCurrentProcess, MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2};
+        // SAFETY: a view we mapped and took out of our books; it becomes a
+        // placeholder again.
+        let gone = super::counted(super::Call::Unmap, || unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut std::ffi::c_void },
+                MEM_PRESERVE_PLACEHOLDER,
+            )
+        });
+        if gone == 0 {
+            tracing::warn!(address = format_args!("{at:#x}"), error = %std::io::Error::last_os_error(), "a view unmapped behind was not unmapped");
+        } else {
+            super::views_counted(darner_gpu::memcalls::Fix::ViewsUnmapped);
+        }
+    }
+
+    /// The thread: the oldest views left, a turn at a time, each turn under
+    /// the change of mapping of their pages, the GPU side told again first.
+    fn serve() {
+        loop {
+            let next = {
+                let mut left = left();
+                loop {
+                    let next = left.peek(TURN);
+                    if !next.is_empty() {
+                        if quiet() || N.load(Ordering::Acquire) > MOST {
+                            break next;
+                        }
+                        left = LEFT.1.wait_timeout(left, QUIET).unwrap_or_else(|e| e.into_inner()).0;
+                        continue;
+                    }
+                    left = LEFT.1.wait(left).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let ranges: Vec<(usize, usize)> = next.iter().map(|&at| (at, PAGE)).collect();
+            // Taken before marking them going: a caller of `settle` that
+            // holds a change of these pages takes them itself meanwhile.
+            let changing = darner_gpu::title_memory_remapping_of(&ranges);
+            let taken = left().take_these(&next);
+            if !taken.is_empty() {
+                darner_gpu::title_memory_freed_gathered(|| {
+                    for (at, len) in super::joined_ranges(taken.iter().map(|&at| (at, PAGE)).collect()) {
+                        darner_gpu::title_memory_unmapping(at, len);
+                    }
+                });
+                for &at in &taken {
+                    unmap(at);
+                }
+            }
+            drop(changing);
+            let mut left = left();
+            left.gone(&taken);
+            N.fetch_sub(taken.len(), Ordering::AcqRel);
+            drop(left);
+            LEFT.1.notify_all();
+        }
+    }
 }
 
 /// The threads that do the system calls of [`change`].
@@ -3613,7 +3962,7 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, behind: op.behind };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -3654,6 +4003,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
+    behind::settle(base, len);
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -3672,6 +4022,7 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// [`show`]; `quiet`: a failure to map is not said.
 fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+    behind::settle(base, len);
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -4468,6 +4819,7 @@ fn title_code(code: usize) -> bool {
 /// Whether `[base, base + len)` is one placeholder, exactly (Windows asked).
 fn one_placeholder_there(base: usize, len: usize) -> bool {
     use darner_gpu::memcalls::sys::VirtualQuery;
+    behind::settle(base, len);
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -4800,6 +5152,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    // A view unmapped behind is a placeholder to it (with no size: all of them).
+    behind::settle(address as usize, if size == 0 { usize::MAX - address as usize } else { size });
     // The title splitting or joining its graphics heap where it is private
     // memory ([`private_heap`]): nothing to split.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
@@ -4829,6 +5183,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     use darner_gpu::memcalls::sys::VirtualQuery;
     materialize_for(address as usize, 1, Touch::TitleCall);
+    behind::settle(address as usize, 1);
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
 }
@@ -5739,6 +6094,62 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// Views left to unmap later ([`unmap_behind`]): a caller takes those
+    /// queued in its range and waits for those going; the thread takes
+    /// what it looked at if still queued; what is gone leaves the order.
+    #[test]
+    fn views_unmapped_behind_are_taken_once() {
+        use behind::{Left, Stage};
+        let p = PAGE;
+        let mut left = Left::default();
+        for k in [1, 2, 3, 5] {
+            left.put(k * p);
+        }
+        left.put(2 * p);
+        assert_eq!(left.order.len(), 4);
+        assert_eq!(left.peek(2), vec![p, 2 * p]);
+        // The thread looked at the first two; a caller takes 2 and 3 first.
+        assert_eq!(left.take_in(2 * p + 7, p), (vec![2 * p, 3 * p], false));
+        assert_eq!(left.take_these(&[p, 2 * p]), vec![p]);
+        // Now all of 1 to 3 are going: a caller there waits.
+        assert_eq!(left.take_in(p, 3 * p), (Vec::new(), true));
+        // A range that ends where a view begins does not reach it.
+        assert_eq!(left.take_in(4 * p, p), (Vec::new(), false));
+        left.gone(&[2 * p, 3 * p]);
+        left.gone(&[p]);
+        assert_eq!(left.at.get(&(5 * p)), Some(&Stage::Queued));
+        assert_eq!(left.order.iter().copied().collect::<Vec<_>>(), vec![5 * p]);
+        assert_eq!(left.peek(64), vec![5 * p]);
+        // Put again after it went: queued once more.
+        left.put(p);
+        assert_eq!(left.peek(64), vec![5 * p, p]);
+    }
+
+    /// The GPU side is told of a group's pages in runs ([`notes_joined`]):
+    /// neighbouring addresses join, and what they show joins only where it
+    /// is a section's neighbouring pages.
+    #[test]
+    fn neighbouring_pages_are_told_in_runs() {
+        let p = PAGE;
+        assert_eq!(joined_ranges(vec![(3 * p, p), (p, p), (2 * p, p), (6 * p, p)]), vec![(p, 3 * p), (6 * p, p)]);
+        assert_eq!(joined_ranges(vec![(p, 2 * p), (2 * p, p)]), vec![(p, 2 * p)]);
+        assert!(joined_ranges(Vec::new()).is_empty());
+        let (s, t) = (0x100, 0x200);
+        let views = vec![
+            (2 * p, s, 5 * p as u64),
+            (p, s, 4 * p as u64),
+            // The next address, another section.
+            (3 * p, t, 6 * p as u64),
+            // The next address, the same section, not its next page.
+            (4 * p, t, 9 * p as u64),
+            (5 * p, t, 10 * p as u64),
+        ];
+        assert_eq!(
+            joined_views(views),
+            vec![(p, 2 * p, s, 4 * p as u64), (3 * p, p, t, 6 * p as u64), (4 * p, 2 * p, t, 9 * p as u64)]
+        );
     }
 
     /// An address and a page count the title gives that run past the top of
