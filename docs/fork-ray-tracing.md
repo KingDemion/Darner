@@ -145,6 +145,17 @@ after it was given them as an unordered access view.
 Every ten seconds the log has a line "title memory by address: ..." with pages,
 dispatches, faults and what came.
 
+## Reflection resolution
+
+1. In F1, go to **PICTURE** and enable **RAY TRACING**.
+2. Set **REFLECTION RESOLUTION** to **FULL** and restart.
+
+**Full** traces reflections at the internal render resolution. **Half** uses the default title profiles.
+
+```powershell
+darner play --set DARNER_REFLECTION_RESOLUTION=full
+```
+
 ## Known gaps
 
 - Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of
